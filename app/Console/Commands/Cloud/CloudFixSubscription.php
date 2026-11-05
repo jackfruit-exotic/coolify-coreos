@@ -4,6 +4,8 @@ namespace App\Console\Commands\Cloud;
 
 use App\Models\Team;
 use Illuminate\Console\Command;
+use Stripe\Exception\InvalidRequestException;
+use Stripe\StripeClient;
 
 class CloudFixSubscription extends Command
 {
@@ -31,7 +33,7 @@ class CloudFixSubscription extends Command
      */
     public function handle()
     {
-        $stripe = new \Stripe\StripeClient(config('subscription.stripe_api_key'));
+        $stripe = app(StripeClient::class);
 
         if ($this->option('verify-all')) {
             return $this->verifyAllActiveSubscriptions($stripe);
@@ -111,7 +113,7 @@ class CloudFixSubscription extends Command
     /**
      * Fix canceled subscriptions in the database
      */
-    private function fixCanceledSubscriptions(\Stripe\StripeClient $stripe)
+    private function fixCanceledSubscriptions(StripeClient $stripe)
     {
         $isDryRun = $this->option('dry-run');
         $checkOne = $this->option('one');
@@ -206,7 +208,7 @@ class CloudFixSubscription extends Command
                         send_internal_notification($notificationMessage);
 
                         // Apply the same logic as customer.subscription.deleted webhook
-                        $team->subscriptionEnded();
+                        $team->subscriptionEnded($subscription);
 
                         $fixedCount++;
                         $this->info("  ✓ Fixed subscription for Team ID: {$team->id}");
@@ -220,7 +222,7 @@ class CloudFixSubscription extends Command
                         break;
                     }
                 }
-            } catch (\Stripe\Exception\InvalidRequestException $e) {
+            } catch (InvalidRequestException $e) {
                 if ($e->getStripeCode() === 'resource_missing') {
                     $toFixCount++;
 
@@ -278,7 +280,7 @@ class CloudFixSubscription extends Command
                         send_internal_notification($notificationMessage);
 
                         // Apply the same logic as customer.subscription.deleted webhook
-                        $team->subscriptionEnded();
+                        $team->subscriptionEnded($subscription);
 
                         $fixedCount++;
                         $this->info("  ✓ Fixed missing subscription for Team ID: {$team->id}");
@@ -326,7 +328,7 @@ class CloudFixSubscription extends Command
     /**
      * Verify all active subscriptions against Stripe API
      */
-    private function verifyAllActiveSubscriptions(\Stripe\StripeClient $stripe)
+    private function verifyAllActiveSubscriptions(StripeClient $stripe)
     {
         $isDryRun = $this->option('dry-run');
         $shouldFix = $this->option('fix-verified');
@@ -570,7 +572,7 @@ class CloudFixSubscription extends Command
                             break;
                     }
 
-                } catch (\Stripe\Exception\InvalidRequestException $e) {
+                } catch (InvalidRequestException $e) {
                     $this->error('  → Error: '.$e->getMessage());
 
                     if ($e->getStripeCode() === 'resource_missing' || $e->getHttpStatus() === 404) {
@@ -724,13 +726,13 @@ class CloudFixSubscription extends Command
         send_internal_notification($message);
 
         // Call the team's subscription ended method which properly cleans up
-        $team->subscriptionEnded();
+        $team->subscriptionEnded($subscription);
     }
 
     /**
      * Search for subscriptions by customer ID
      */
-    private function searchSubscriptionsByCustomer(\Stripe\StripeClient $stripe, $customerId, $requireActive = false)
+    private function searchSubscriptionsByCustomer(StripeClient $stripe, $customerId, $requireActive = false)
     {
         try {
             $subscriptions = $stripe->subscriptions->all([
@@ -770,7 +772,7 @@ class CloudFixSubscription extends Command
     /**
      * Search for subscriptions by team member emails
      */
-    private function searchSubscriptionsByEmails(\Stripe\StripeClient $stripe, $emails)
+    private function searchSubscriptionsByEmails(StripeClient $stripe, $emails)
     {
         $this->line('  → Searching by team member emails...');
 

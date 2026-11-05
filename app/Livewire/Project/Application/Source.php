@@ -3,8 +3,14 @@
 namespace App\Livewire\Project\Application;
 
 use App\Models\Application;
+use App\Models\GiteaApp;
+use App\Models\GithubApp;
+use App\Models\GitlabApp;
 use App\Models\PrivateKey;
+use App\Rules\ValidGitBranch;
 use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
+use Illuminate\Support\Facades\Gate;
+use Illuminate\Validation\ValidationException;
 use Livewire\Attributes\Locked;
 use Livewire\Attributes\Validate;
 use Livewire\Component;
@@ -21,20 +27,32 @@ class Source extends Component
     #[Validate(['nullable', 'string'])]
     public ?string $privateKeyName = null;
 
-    #[Validate(['nullable', 'integer'])]
+    #[Locked]
     public ?int $privateKeyId = null;
 
     #[Validate(['required', 'string'])]
     public string $gitRepository;
 
-    #[Validate(['required', 'string'])]
+    #[Validate(['required', 'string', new ValidGitBranch])]
     public string $gitBranch;
 
-    #[Validate(['nullable', 'string'])]
+    #[Validate(['nullable', 'string', 'regex:/^[a-zA-Z0-9][a-zA-Z0-9._\-\/]*$/'])]
     public ?string $gitCommitSha = null;
 
     #[Locked]
     public $sources;
+
+    #[Validate(['nullable', 'string', 'max:255', 'regex:/^[^:\r\n]*$/'])]
+    public ?string $gitHttpsUsername = null;
+
+    /**
+     * Write-only: the saved password or token is never sent to the browser.
+     */
+    #[Validate(['nullable', 'string', 'max:2048', 'regex:/^[^\r\n]*$/'])]
+    public ?string $gitHttpsPassword = null;
+
+    #[Locked]
+    public bool $hasGitHttpsPassword = false;
 
     public function mount()
     {
@@ -62,16 +80,23 @@ class Source extends Component
         $this->gitCommitSha = trim($this->gitCommitSha);
     }
 
-    public function syncData(bool $toModel = false)
+    private function syncData(bool $toModel = false): void
     {
         if ($toModel) {
             $this->validate();
-            $this->application->update([
+            $this->application->fill([
                 'git_repository' => $this->gitRepository,
                 'git_branch' => $this->gitBranch,
                 'git_commit_sha' => $this->gitCommitSha,
                 'private_key_id' => $this->privateKeyId,
             ]);
+            if (filled($this->gitHttpsPassword)) {
+                $this->application->git_https_username = $this->gitHttpsUsername;
+                $this->application->git_https_password = $this->gitHttpsPassword;
+            } elseif ($this->hasGitHttpsPassword) {
+                $this->application->git_https_username = $this->gitHttpsUsername;
+            }
+            $this->application->save();
             // Refresh to get the trimmed values from the model
             $this->application->refresh();
             $this->syncData(false);
@@ -81,21 +106,55 @@ class Source extends Component
             $this->gitCommitSha = $this->application->git_commit_sha;
             $this->privateKeyId = $this->application->private_key_id;
             $this->privateKeyName = data_get($this->application, 'private_key.name');
+            $this->gitHttpsUsername = $this->application->git_https_username;
+            $this->gitHttpsPassword = null;
+            $this->hasGitHttpsPassword = filled($this->application->git_https_password);
         }
+    }
+
+    /**
+     * Other keys and sources of the team. Users without write access on the whole team keep the ones the
+     * application already uses, so they only see those.
+     */
+    private function canUseTeamCredentials(): bool
+    {
+        return Gate::allows('useTeamCredentials', $this->application);
     }
 
     private function getPrivateKeys()
     {
-        $this->privateKeys = PrivateKey::whereTeamId(currentTeam()->id)->get()->reject(function ($key) {
+        if (! $this->canUseTeamCredentials()) {
+            $this->privateKeys = collect();
+
+            return;
+        }
+
+        $this->privateKeys = PrivateKey::where('team_id', $this->application->team()->id)->get()->reject(function ($key) {
             return $key->id == $this->privateKeyId;
         });
     }
 
     private function getSources()
     {
-        // filter the current source out
-        $this->sources = currentTeam()->sources()->whereNotNull('app_id')->reject(function ($source) {
-            return $source->id === $this->application->source_id;
+        if (! $this->canUseTeamCredentials()) {
+            $this->sources = collect();
+
+            return;
+        }
+
+        $this->sources = $this->application->team()->sources()->filter(function ($source) {
+            if ($source->id === $this->application->source_id
+                && $source->getMorphClass() === $this->application->source_type) {
+                return false;
+            }
+            if ($source instanceof GithubApp) {
+                return ! is_null($source->app_id);
+            }
+            if ($source instanceof GitlabApp || $source instanceof GiteaApp) {
+                return $source->isConnected();
+            }
+
+            return true;
         })->sortBy('name');
     }
 
@@ -103,12 +162,15 @@ class Source extends Component
     {
         try {
             $this->authorize('update', $this->application);
-            $this->privateKeyId = $privateKeyId;
+            $this->authorize('useTeamCredentials', $this->application);
+            $key = PrivateKey::where('team_id', $this->application->team()->id)->findOrFail($privateKeyId);
+            $this->privateKeyId = $key->id;
             $this->syncData(true);
             $this->getPrivateKeys();
             $this->application->refresh();
             $this->privateKeyName = $this->application->private_key->name;
             $this->dispatch('success', 'Private key updated!');
+            $this->dispatch('configurationChanged');
         } catch (\Throwable $e) {
             return handleError($e, $this);
         }
@@ -122,8 +184,28 @@ class Source extends Component
             if (str($this->gitCommitSha)->isEmpty()) {
                 $this->gitCommitSha = 'HEAD';
             }
+            if (filled($this->gitHttpsUsername) && blank($this->gitHttpsPassword) && ! $this->hasGitHttpsPassword) {
+                throw ValidationException::withMessages(['gitHttpsPassword' => 'Enter the password or token for this username.']);
+            }
             $this->syncData(true);
             $this->dispatch('success', 'Application source updated!');
+            $this->dispatch('configurationChanged');
+        } catch (\Throwable $e) {
+            return handleError($e, $this);
+        }
+    }
+
+    public function removeGitHttpsCredential()
+    {
+        try {
+            $this->authorize('update', $this->application);
+            $this->application->forceFill([
+                'git_https_username' => null,
+                'git_https_password' => null,
+            ])->save();
+            $this->syncData();
+            $this->dispatch('success', 'HTTPS credentials removed.');
+            $this->dispatch('configurationChanged');
         } catch (\Throwable $e) {
             return handleError($e, $this);
         }
@@ -131,23 +213,45 @@ class Source extends Component
 
     public function changeSource($sourceId, $sourceType)
     {
-
         try {
             $this->authorize('update', $this->application);
+            $this->authorize('useTeamCredentials', $this->application);
+            $allowedSourceTypes = [GithubApp::class, GitlabApp::class, GiteaApp::class];
+            abort_unless(in_array($sourceType, $allowedSourceTypes, true), 404);
+            $teamId = $this->application->team()->id;
+            $source = $sourceType::query()
+                ->where(fn ($query) => $query->where('team_id', $teamId)->orWhere('is_system_wide', true))
+                ->findOrFail($sourceId);
             $this->application->update([
-                'source_id' => $sourceId,
+                'source_id' => $source->id,
                 'source_type' => $sourceType,
             ]);
+            $this->dispatch('configurationChanged');
 
             ['repository' => $customRepository] = $this->application->customRepository();
-            $repository = githubApi($this->application->source, "repos/{$customRepository}");
-            $data = data_get($repository, 'data');
-            $repository_project_id = data_get($data, 'id');
-            if (isset($repository_project_id)) {
-                if ($this->application->repository_project_id !== $repository_project_id) {
-                    $this->application->repository_project_id = $repository_project_id;
-                    $this->application->save();
+            $repositorySlug = gitRepositorySlug($customRepository);
+            $repository_project_id = null;
+
+            if ($sourceType === GithubApp::class) {
+                $repository = githubApi($source, "repos/{$repositorySlug}");
+                $repository_project_id = data_get($repository, 'data.id');
+            } elseif ($sourceType === GitlabApp::class) {
+                if ($source->isConnected()) {
+                    $encoded = urlencode($repositorySlug);
+                    $project = gitlabApi($source, "/projects/{$encoded}");
+                    $repository_project_id = data_get($project, 'data.id');
                 }
+            } elseif ($sourceType === GiteaApp::class) {
+                if ($source->isConnected()) {
+                    $repositoryPath = collect(explode('/', $repositorySlug, 2))->map(fn ($part) => rawurlencode($part))->implode('/');
+                    $repository = giteaApi($source, "/repos/{$repositoryPath}");
+                    $repository_project_id = data_get($repository, 'data.id');
+                }
+            }
+
+            if (isset($repository_project_id) && $this->application->repository_project_id !== $repository_project_id) {
+                $this->application->repository_project_id = $repository_project_id;
+                $this->application->save();
             }
 
             $this->application->refresh();

@@ -15,14 +15,15 @@ services:
       - REQUIRE_CERTIFICATE=${REQUIRE_CERTIFICATE:-false}
       - ALLOW_ANONYMOUS=${ALLOW_ANONYMOUS:-true}
     volumes:
-      - mosquitto-config:/mosquitto/config
-      - mosquitto-certs:/certs
+      - "./mosquitto/config:/mosquitto/config"
+      - "./certs:/certs"
+    ports:
+      - "8883:8883"
     healthcheck:
       test: ["CMD-SHELL", "exit 0"]
       interval: 30s
       timeout: 10s
       retries: 3
-
     entrypoint: 'sh -c "
       if [ ''$REQUIRE_CERTIFICATE'' = ''true'' ]; then
       echo ''listener 8883'' > /mosquitto/config/mosquitto.conf &&
@@ -36,9 +37,7 @@ services:
       echo ''allow_anonymous ''$ALLOW_ANONYMOUS >> /mosquitto/config/mosquitto.conf;
       if [ -n ''$SERVICE_USER_MOSQUITTO'' ] && [ -n ''$SERVICE_PASSWORD_MOSQUITTO'' ]; then
       echo ''password_file /mosquitto/config/passwords'' >> /mosquitto/config/mosquitto.conf &&
-      touch /mosquitto/config/passwords &&
-      chmod 0700 /mosquitto/config/passwords &&
-      chown root:root /mosquitto/config/passwords &&
+      rm -f /mosquitto/config/passwords &&
       mosquitto_passwd -b -c /mosquitto/config/passwords $SERVICE_USER_MOSQUITTO $SERVICE_PASSWORD_MOSQUITTO &&
       chown mosquitto:mosquitto /mosquitto/config/passwords;
       fi &&

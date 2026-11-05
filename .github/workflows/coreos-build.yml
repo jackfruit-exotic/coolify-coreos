@@ -1,0 +1,38 @@
+name: Build CoreOS fork
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Image tag to publish (for example 4.6.0-coreos.1)
+        required: true
+        default: 4.6.0-coreos.1
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/production/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ghcr.io/${{ github.repository }}:${{ inputs.tag }}
+          build-args: |
+            COOLIFY_VERSION=${{ inputs.tag }}
+            GIT_SHA=${{ github.sha }}
